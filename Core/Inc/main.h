@@ -53,7 +53,6 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
-uint32_t calculate_uart_delay(uint32_t baud_rate, uint32_t num_bytes);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/

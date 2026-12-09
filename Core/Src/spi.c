@@ -21,7 +21,6 @@
 #include "spi.h"
 
 /* USER CODE BEGIN 0 */
-volatile bool fSpi1EndTransmission = false;
 /* USER CODE END 0 */
 
 SPI_HandleTypeDef hspi1;
@@ -162,11 +161,4 @@ void HAL_SPI_MspDeInit(SPI_HandleTypeDef* spiHandle)
 }
 
 /* USER CODE BEGIN 1 */
-void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
-{
-	 if (hspi == &hspi1)
-	 {
-		 fSpi1EndTransmission = true;
-	 }
-}
 /* USER CODE END 1 */

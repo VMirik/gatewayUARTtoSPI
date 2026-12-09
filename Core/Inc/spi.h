@@ -35,13 +35,11 @@ extern "C" {
 extern SPI_HandleTypeDef hspi1;
 
 /* USER CODE BEGIN Private defines */
-extern volatile bool fSpi1EndTransmission;
 /* USER CODE END Private defines */
 
 void MX_SPI1_Init(void);
 
 /* USER CODE BEGIN Prototypes */
-void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi);
 /* USER CODE END Prototypes */
 
 #ifdef __cplusplus

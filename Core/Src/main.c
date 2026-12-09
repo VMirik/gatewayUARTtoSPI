@@ -59,13 +59,6 @@ void MX_FREERTOS_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-uint32_t calculate_uart_delay(uint32_t baud_rate, uint32_t num_bytes)
-{
-    float bits_per_byte = 10.0;
-    float time_in_seconds = (bits_per_byte * num_bytes) / baud_rate;
-    float time_in_milliseconds = time_in_seconds * 1000.0;
-    return time_in_milliseconds;
-}
 /* USER CODE END 0 */
 
 /**

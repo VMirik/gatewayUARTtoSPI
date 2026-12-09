@@ -28,8 +28,6 @@
 #include "spi.h"
 #include "usart.h"
 #include "queue.h"
-#include "semphr.h"
-#include "stm32f1xx_hal.h"
 #include <string.h>
 /* USER CODE END Includes */
 
@@ -40,7 +38,34 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define BUFFER_SIZE 255
+/*
+ * Protocol: a packet is a string of non-zero bytes terminated by 0x00.
+ *
+ * SPI (master, full duplex): every transaction is one fixed frame of
+ * BUFFER_SIZE bytes. MOSI carries the next packet from UART padded with
+ * zeros (or only zeros when there is nothing to send, just to poll the
+ * slave). MISO carries a packet from the slave; a frame starting with 0x00
+ * means "slave has nothing to send".
+ *
+ * UART: received bytes are split into packets on 0x00. Data without a
+ * terminator is also forwarded when it reaches PACKET_MAX_LEN bytes or the
+ * line stays idle for UART_IDLE_FLUSH_MS. Packets from SPI are sent to UART
+ * together with the 0x00 terminator.
+ */
+#define BUFFER_SIZE           255U              /* SPI frame size and UART RX ring size */
+#define PACKET_MAX_LEN        (BUFFER_SIZE - 1U) /* UART->SPI payload, frame always keeps a 0x00 */
+#define QUEUE_LENGTH          10U
+
+#define SPI_POLL_PERIOD_MS    10U   /* poll period of the slave when there is nothing to send */
+#define SPI_XFER_TIMEOUT_MS   50U   /* one frame at 1 Mbit/s takes ~2 ms */
+#define UART_POLL_PERIOD_MS   1U    /* RX ring (255 bytes) fills in ~22 ms at 115200 */
+#define UART_IDLE_FLUSH_MS    20U   /* forward unterminated data after this pause */
+
+typedef struct
+{
+  uint16_t len;                  /* payload length, without the 0x00 terminator */
+  uint8_t  data[BUFFER_SIZE];
+} Packet_t;
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -52,16 +77,19 @@
 /* USER CODE BEGIN Variables */
 QueueHandle_t xQueueUSARTtoSPI;
 QueueHandle_t xQueueSPItoUSART;
-SemaphoreHandle_t xMutex;
 
-uint8_t filler_data[BUFFER_SIZE];
-uint8_t received_data[BUFFER_SIZE];
-uint8_t uartBufferRX[BUFFER_SIZE];
-uint8_t uartBufferTX[BUFFER_SIZE];
-uint8_t tmpBuff[BUFFER_SIZE];
+/* SPI side (used only by TaskSPI and the SPI DMA callbacks) */
+static uint8_t spiTxFrame[BUFFER_SIZE];
+static uint8_t spiRxFrame[BUFFER_SIZE];
+static Packet_t spiPacket;
+static volatile bool spiXferError = false;
 
-bool fUartToSpiSending = false;
-UBaseType_t sizeOfQueue = 10;
+/* UART side (used only by TaskUSART and the UART callbacks) */
+static uint8_t uartRxRing[BUFFER_SIZE];       /* circular DMA buffer */
+static uint8_t uartTxBuf[BUFFER_SIZE + 1U];   /* payload + 0x00 */
+static Packet_t uartRxPacket;                 /* packet being assembled from UART */
+static Packet_t uartTxPacket;
+static volatile bool uartRxRestartRequest = false;
 
 /* USER CODE END Variables */
 /* Definitions for TaskSPI */
@@ -81,8 +109,9 @@ const osThreadAttr_t TaskUSART_attributes = {
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
-void vTaskUSART(void *pvParameters);
-void vTaskSPI(void *pvParameters);
+static HAL_StatusTypeDef SPI_TransferFrame(void);
+static void UART_StartRx(void);
+static uint16_t UART_RxWritePos(void);
 /* USER CODE END FunctionPrototypes */
 
 void vTaskSPI(void *argument);
@@ -105,7 +134,7 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
-	xMutex = xSemaphoreCreateMutex();
+  /* add semaphores, ... */
   /* USER CODE END RTOS_SEMAPHORES */
 
   /* USER CODE BEGIN RTOS_TIMERS */
@@ -113,8 +142,8 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
-    xQueueUSARTtoSPI = xQueueCreate(sizeOfQueue, BUFFER_SIZE);
-    xQueueSPItoUSART = xQueueCreate(sizeOfQueue, BUFFER_SIZE);
+  xQueueUSARTtoSPI = xQueueCreate(QUEUE_LENGTH, sizeof(Packet_t));
+  xQueueSPItoUSART = xQueueCreate(QUEUE_LENGTH, sizeof(Packet_t));
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -129,7 +158,12 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
-  /* add events, ... */
+  /* Not enough FreeRTOS heap (configTOTAL_HEAP_SIZE) - stop here, do not run half-initialized */
+  if ((xQueueUSARTtoSPI == NULL) || (xQueueSPItoUSART == NULL) ||
+      (TaskSPIHandle == NULL) || (TaskUSARTHandle == NULL))
+  {
+    Error_Handler();
+  }
   /* USER CODE END RTOS_EVENTS */
 
 }
@@ -137,6 +171,8 @@ void MX_FREERTOS_Init(void) {
 /* USER CODE BEGIN Header_vTaskSPI */
 /**
   * @brief  Function implementing the TaskSPI thread.
+  *         SPI master: sends packets from UART, polls the slave and forwards
+  *         its packets to UART.
   * @param  argument: Not used
   * @retval None
   */
@@ -144,82 +180,45 @@ void MX_FREERTOS_Init(void) {
 void vTaskSPI(void *argument)
 {
   /* USER CODE BEGIN vTaskSPI */
-
-	memset(&filler_data[0], 0, BUFFER_SIZE);
-	memset(&received_data[0], 0, BUFFER_SIZE);
-
-	fSpi1EndTransmission = false;
-
-	HAL_SPI_Transmit_DMA(&hspi1, filler_data, BUFFER_SIZE); // не цекличное
-	HAL_SPI_Receive_DMA(&hspi1, received_data, BUFFER_SIZE);
-
-
   /* Infinite loop */
-    for(;;)
+  for(;;)
+  {
+    /* Whatever the slave sends must have a place to go: wait while UART side is full */
+    if (uxQueueSpacesAvailable(xQueueSPItoUSART) == 0U)
     {
-    	do
-    	{
-    	    if(fSpi1EndTransmission)
-    	    {
-    	    	uint16_t packedSize = 0;
-    		    // ======================== Outgoing Packet Handler =============================
-    		    if(fUartToSpiSending || uxQueueMessagesWaiting(xQueueUSARTtoSPI) > 0)
-    		    {
-    	    		if (xSemaphoreTake(xMutex, portMAX_DELAY) == pdTRUE)
-    	    		{
-        		        if (xQueueReceive(xQueueUSARTtoSPI, (void*)tmpBuff, 0) == pdTRUE)
-        		        {
-        		    	     memset(&filler_data[0], 0, BUFFER_SIZE);
-        		    	     packedSize = strlen((const char *)tmpBuff);
-        		    	     memcpy(&filler_data[0], &tmpBuff[0], packedSize);
-
-        		        }
-        		        else
-        		        {
-        		        	xSemaphoreGive(xMutex);
-        			        break;
-        		        }
-        		        xSemaphoreGive(xMutex);
-    	    		}
-    		    }
-    		    else
-    		    {
-    		    	//If the queue for sending is full, then we will wait
-    		    	UBaseType_t count = uxQueueMessagesWaiting(xQueueSPItoUSART);
-    		    	if(count < sizeOfQueue)
-    		    	{
-    		    		memset(&filler_data[0], 0, BUFFER_SIZE);
-    		    		packedSize = BUFFER_SIZE;
-    		    	}
-    		    	else
-    		    		break;
-    		    }
-
-
-    		    // ======================== Incoming Packet Handler =============================
-    		    if (xQueueSend(xQueueUSARTtoSPI, (void*)received_data, portMAX_DELAY) != pdPASS)
-    		    {
-    		        // Error sending data to queue
-    		    }
-    		    memset(&received_data[0], 0, BUFFER_SIZE);
-
-    		    fSpi1EndTransmission = false;
-    		    HAL_SPI_Transmit_DMA(&hspi1, filler_data, packedSize);
-    		    HAL_SPI_Receive_DMA(&hspi1, received_data, BUFFER_SIZE);
-    	    }
-    	}
-    	while(0);
-
-
-
-      osDelay(10);
+      osDelay(1);
+      continue;
     }
+
+    /* Next packet from UART, or an empty (all zeros) frame to poll the slave */
+    memset(spiTxFrame, 0, sizeof(spiTxFrame));
+    if (xQueueReceive(xQueueUSARTtoSPI, &spiPacket, pdMS_TO_TICKS(SPI_POLL_PERIOD_MS)) == pdPASS)
+    {
+      memcpy(spiTxFrame, spiPacket.data, spiPacket.len);
+    }
+
+    if (SPI_TransferFrame() != HAL_OK)
+    {
+      continue;
+    }
+
+    /* Packet from the slave: bytes up to the first 0x00 */
+    uint16_t len = (uint16_t)strnlen((const char *)spiRxFrame, sizeof(spiRxFrame));
+    if (len > 0U)
+    {
+      spiPacket.len = len;
+      memcpy(spiPacket.data, spiRxFrame, len);
+      /* Space was checked above and this task is the only producer */
+      (void)xQueueSend(xQueueSPItoUSART, &spiPacket, 0);
+    }
+  }
   /* USER CODE END vTaskSPI */
 }
 
 /* USER CODE BEGIN Header_vTaskUSART */
 /**
 * @brief Function implementing the TaskUSART thread.
+*        Splits UART RX stream into packets for SPI and sends packets from SPI.
 * @param argument: Not used
 * @retval None
 */
@@ -227,91 +226,152 @@ void vTaskSPI(void *argument)
 void vTaskUSART(void *argument)
 {
   /* USER CODE BEGIN vTaskUSART */
-	uint16_t currentPos = 0;
-	memset(&uartBufferRX[0], 0, BUFFER_SIZE);
-	memset(&uartBufferTX[0], 0, BUFFER_SIZE);
-	HAL_UART_Receive_DMA(&huart1, &uartBufferRX[0], BUFFER_SIZE); // circle
+  uint16_t rxReadPos = 0;
+  bool packetReady = false;
+  TickType_t lastRxTick = xTaskGetTickCount();
 
-	uint32_t delay_ms = calculate_uart_delay(huart1.Init.BaudRate, (uint32_t)BUFFER_SIZE);
-	uint32_t delay_counter = delay_ms;
-	fUartToSpiSending = false;
+  uartRxPacket.len = 0;
+  UART_StartRx();
+
   /* Infinite loop */
-    for(;;)
+  for(;;)
+  {
+    /* Reception was stopped by a UART error (see HAL_UART_ErrorCallback) */
+    if (uartRxRestartRequest)
     {
-    	// ======================== Incoming Packet Handler =============================
-    	if(--delay_counter == 0)
-    	{
-    		delay_counter = delay_ms;
-
-
-    	    uint16_t newPos = BUFFER_SIZE - __HAL_DMA_GET_COUNTER(huart1.hdmarx);
-    	    if(currentPos != newPos)
-    	    {
-
-
-    	    	uint16_t len = currentPos > newPos ? BUFFER_SIZE - currentPos + newPos : newPos - currentPos;
-     	    	uint16_t tmpPos = currentPos;
-    		    uint32_t i = 0;
-    		    if (xSemaphoreTake(xMutex, portMAX_DELAY) == pdTRUE)
-    		    {
-    		    	fUartToSpiSending = true;
-    		        memset(&tmpBuff[0], 0, BUFFER_SIZE);
-    		        do
-                    {
-    			        tmpPos += 1;
-    			        tmpPos %= BUFFER_SIZE;
-    			        tmpBuff[i++] = uartBufferRX[tmpPos];
-
-            	        if(uartBufferRX[tmpPos] == 0x00)
-            	        {
-            	    	    fUartToSpiSending = false;
-            	    	    if(len == 1) break;
-            	        }
-
-                    }
-    		        while(--len > 0);
-
-    		        if(len > 0)
-    			        currentPos = tmpPos;
-    		        else
-    			        currentPos = newPos;
-
-                    if (tmpBuff[0]!= 0 && xQueueSend(xQueueUSARTtoSPI, (void*)tmpBuff, portMAX_DELAY) == pdPASS)
-                    {
-                        //
-                    }
-                    xSemaphoreGive(xMutex);
-    		    }
-    	    }
-    	}
-
-    	// ======================== Outgoing Packet Handler =============================
-    	if (huart1.gState != HAL_UART_STATE_READY)
-    	{
-    		if (xSemaphoreTake(xMutex, portMAX_DELAY) == pdTRUE)
-    		{
-  		        if (xQueueReceive(xQueueSPItoUSART, (void*)tmpBuff, 0) == pdTRUE)
-   		        {
-  		    	    uint16_t packedSize = strlen((const char *)tmpBuff) + 1;
-  		    	    memcpy(&uartBufferTX[0], &tmpBuff[0], packedSize);
-
-  		    	    if (HAL_UART_Transmit_DMA(&huart1, &uartBufferTX[0], packedSize) != HAL_OK)
-   			        {
-   			           // Error in transmission
-   			           //Error_Handler();
-   			        }
-   		        }
-  		        xSemaphoreGive(xMutex);
-   		    }
-    	}
-
-        osDelay(1);
+      uartRxRestartRequest = false;
+      UART_StartRx();
+      rxReadPos = 0;
     }
+
+    // ======================== Incoming Packet Handler (UART -> SPI) ===============
+    uint16_t writePos = UART_RxWritePos();
+    if (writePos != rxReadPos)
+    {
+      lastRxTick = xTaskGetTickCount();
+    }
+
+    for (;;)
+    {
+      if (packetReady)
+      {
+        /* Queue full: leave the rest in the ring and try again on the next tick */
+        if (xQueueSend(xQueueUSARTtoSPI, &uartRxPacket, 0) != pdPASS)
+        {
+          break;
+        }
+        packetReady = false;
+        uartRxPacket.len = 0;
+      }
+
+      if (rxReadPos == writePos)
+      {
+        break;
+      }
+
+      uint8_t byte = uartRxRing[rxReadPos];
+      rxReadPos = (uint16_t)((rxReadPos + 1U) % BUFFER_SIZE);
+
+      if (byte == 0x00U)
+      {
+        packetReady = (uartRxPacket.len > 0U);   /* skip empty packets */
+      }
+      else
+      {
+        uartRxPacket.data[uartRxPacket.len++] = byte;
+        packetReady = (uartRxPacket.len >= PACKET_MAX_LEN);
+      }
+    }
+
+    /* Data without terminator: forward it once the line is quiet */
+    if (!packetReady && (uartRxPacket.len > 0U) &&
+        ((xTaskGetTickCount() - lastRxTick) >= pdMS_TO_TICKS(UART_IDLE_FLUSH_MS)))
+    {
+      packetReady = true;
+    }
+
+    // ======================== Outgoing Packet Handler (SPI -> UART) ===============
+    if (huart1.gState == HAL_UART_STATE_READY)
+    {
+      if (xQueueReceive(xQueueSPItoUSART, &uartTxPacket, 0) == pdPASS)
+      {
+        memcpy(uartTxBuf, uartTxPacket.data, uartTxPacket.len);
+        uartTxBuf[uartTxPacket.len] = 0x00U;
+        (void)HAL_UART_Transmit_DMA(&huart1, uartTxBuf, (uint16_t)(uartTxPacket.len + 1U));
+      }
+    }
+
+    osDelay(UART_POLL_PERIOD_MS);
+  }
   /* USER CODE END vTaskUSART */
 }
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+
+/* One full-duplex SPI frame: spiTxFrame out, spiRxFrame in. Blocks the calling task. */
+static HAL_StatusTypeDef SPI_TransferFrame(void)
+{
+  (void)ulTaskNotifyTake(pdTRUE, 0);   /* drop a stale notification, if any */
+  spiXferError = false;
+
+  if (HAL_SPI_TransmitReceive_DMA(&hspi1, spiTxFrame, spiRxFrame, BUFFER_SIZE) != HAL_OK)
+  {
+    (void)HAL_SPI_Abort(&hspi1);
+    return HAL_ERROR;
+  }
+
+  if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SPI_XFER_TIMEOUT_MS)) == 0U)
+  {
+    (void)HAL_SPI_Abort(&hspi1);
+    return HAL_TIMEOUT;
+  }
+
+  return spiXferError ? HAL_ERROR : HAL_OK;
+}
+
+static void UART_StartRx(void)
+{
+  memset(uartRxRing, 0, sizeof(uartRxRing));
+  (void)HAL_UART_Receive_DMA(&huart1, uartRxRing, BUFFER_SIZE); /* DMA in circular mode */
+}
+
+/* Index in uartRxRing where DMA will write the next byte */
+static uint16_t UART_RxWritePos(void)
+{
+  uint16_t pos = (uint16_t)(BUFFER_SIZE - __HAL_DMA_GET_COUNTER(huart1.hdmarx));
+  return (pos >= BUFFER_SIZE) ? 0U : pos;
+}
+
+void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
+{
+  if (hspi == &hspi1)
+  {
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR((TaskHandle_t)TaskSPIHandle, &woken);
+    portYIELD_FROM_ISR(woken);
+  }
+}
+
+void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)
+{
+  if (hspi == &hspi1)
+  {
+    BaseType_t woken = pdFALSE;
+    spiXferError = true;
+    vTaskNotifyGiveFromISR((TaskHandle_t)TaskSPIHandle, &woken);
+    portYIELD_FROM_ISR(woken);
+  }
+}
+
+/* HAL stops DMA reception on any RX error (overrun, noise, framing) - restart it from the task */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart == &huart1)
+  {
+    uartRxRestartRequest = true;
+  }
+}
 
 /* USER CODE END Application */
 
